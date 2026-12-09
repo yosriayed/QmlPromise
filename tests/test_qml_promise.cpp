@@ -5,6 +5,7 @@
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QtConcurrent/QtConcurrent>
+#include <memory>
 #include "QmlPromise/QmlPromise"
 
 struct NonDefaultResult
@@ -26,6 +27,44 @@ public:
             return QString("QmlSuccess");
         });
         return QmlPromise::fromFuture(this, future, engine);
+    }
+
+    Q_INVOKABLE QJSValue fetchMappedAsync(int input)
+    {
+        QFuture<NonDefaultResult> future = QtConcurrent::run([input]() {
+            QThread::msleep(15);
+            return NonDefaultResult(input);
+        });
+        return QmlPromise::tryFromFuture(this, future, [](const NonDefaultResult &r) {
+            return QVariantMap{
+                { QStringLiteral("doubled"), r.value * 2 }
+            };
+        });
+    }
+
+    Q_INVOKABLE QJSValue immediateResolved(int value)
+    {
+        return QmlPromise::resolved(this, value);
+    }
+
+    Q_INVOKABLE QJSValue immediateResolvedZero()
+    {
+        return QmlPromise::resolved(this, 0);
+    }
+
+    Q_INVOKABLE QJSValue immediateResolvedVoid()
+    {
+        return QmlPromise::resolved(this);
+    }
+
+    Q_INVOKABLE QJSValue immediateResolvedNullptrEngine()
+    {
+        return QmlPromise::resolved(this, nullptr);
+    }
+
+    Q_INVOKABLE QJSValue immediateRejected(const QString &reason)
+    {
+        return QmlPromise::rejected(this, reason);
     }
 
 private:
@@ -548,6 +587,445 @@ private slots:
         QVERIFY2(!obj.isNull(), qPrintable(component.errorString()));
         QTRY_VERIFY_WITH_TIMEOUT(obj->property("finallyDone").toBool() == true, 5000);
         QCOMPARE(obj->property("result").toString(), QString("QmlSuccess"));
+    }
+
+    void testResolvedImmediate()
+    {
+        QJSEngine engine;
+        QObject context;
+
+        engine.globalObject().setProperty("pVoid", QmlPromise::resolved(&context, &engine));
+        engine.globalObject().setProperty("pZero", QmlPromise::resolved(&context, 0, &engine));
+        engine.globalObject().setProperty("pInt", QmlPromise::resolved(&context, 42, &engine));
+        engine.globalObject().setProperty("pCstr", QmlPromise::resolved(&context, "hello literal", &engine));
+        engine.globalObject().setProperty("pStr", QmlPromise::resolved(&context, QStringLiteral("qt string"), &engine));
+        engine.globalObject().setProperty("pMap", QmlPromise::resolved(&context,
+            QVariantMap{{ QStringLiteral("ok"), true }, { QStringLiteral("count"), 3 }}, &engine));
+        engine.globalObject().setProperty("pDirectEngineVoid", QmlPromise::resolved(&engine));
+        engine.globalObject().setProperty("pDirectEngineVal", QmlPromise::resolved(&engine, 99));
+
+        const auto eval = engine.evaluate(R"js(
+            var done = false;
+            var out = {};
+            Promise.all([pVoid, pZero, pInt, pCstr, pStr, pMap, pDirectEngineVoid, pDirectEngineVal])
+                .then(function(vals) {
+                    out.voidIsUndef = (vals[0] === undefined);
+                    out.zero = vals[1];
+                    out.zeroType = typeof vals[1];
+                    out.num = vals[2];
+                    out.cstr = vals[3];
+                    out.str = vals[4];
+                    out.mapOk = vals[5].ok;
+                    out.mapCount = vals[5].count;
+                    out.directVoid = (vals[6] === undefined);
+                    out.directVal = vals[7];
+                    done = true;
+                });
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+        QTRY_VERIFY(engine.globalObject().property("done").toBool());
+
+        const QJSValue out = engine.globalObject().property("out");
+        QVERIFY(out.property("voidIsUndef").toBool());
+        QCOMPARE(out.property("zero").toInt(), 0);
+        QCOMPARE(out.property("zeroType").toString(), QStringLiteral("number"));
+        QCOMPARE(out.property("num").toInt(), 42);
+        QCOMPARE(out.property("cstr").toString(), QStringLiteral("hello literal"));
+        QCOMPARE(out.property("str").toString(), QStringLiteral("qt string"));
+        QVERIFY(out.property("mapOk").toBool());
+        QCOMPARE(out.property("mapCount").toInt(), 3);
+        QVERIFY(out.property("directVoid").toBool());
+        QCOMPARE(out.property("directVal").toInt(), 99);
+    }
+
+    void testRejectedImmediate()
+    {
+        QJSEngine engine;
+        QmlPromise::installFinallyPolyfill(&engine);
+        QObject context;
+
+        engine.globalObject().setProperty("rStr",
+            QmlPromise::rejected(&context, QStringLiteral("invalid state"), &engine));
+        engine.globalObject().setProperty("rCstr",
+            QmlPromise::rejected(&context, "c-string error", &engine));
+        engine.globalObject().setProperty("rMap",
+            QmlPromise::rejected(&context, QVariantMap{{ QStringLiteral("code"), 400 }}, &engine));
+        engine.globalObject().setProperty("rErr",
+            QmlPromise::rejected(&context,
+                engine.newErrorObject(QJSValue::TypeError, QStringLiteral("bad arg")), &engine));
+        engine.globalObject().setProperty("rDirect",
+            QmlPromise::rejected(&engine, "direct engine"));
+
+        const auto eval = engine.evaluate(R"js(
+            var caught = {};
+            var finallyRan = false;
+            var count = 0;
+            rStr.finally(() => { finallyRan = true; }).catch(e => { caught.str = e; ++count; });
+            rCstr.catch(e => { caught.cstr = e; ++count; });
+            rMap.catch(e => { caught.code = e.code; ++count; });
+            rErr.catch(e => { caught.isTypeError = (e instanceof TypeError); caught.errMsg = e.message; ++count; });
+            rDirect.catch(e => { caught.direct = e; ++count; });
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+        QTRY_COMPARE(engine.globalObject().property("count").toInt(), 5);
+
+        QVERIFY(engine.globalObject().property("finallyRan").toBool());
+        const QJSValue caught = engine.globalObject().property("caught");
+        QCOMPARE(caught.property("str").toString(), QStringLiteral("invalid state"));
+        QCOMPARE(caught.property("cstr").toString(), QStringLiteral("c-string error"));
+        QCOMPARE(caught.property("code").toInt(), 400);
+        QVERIFY(caught.property("isTypeError").toBool());
+        QCOMPARE(caught.property("errMsg").toString(), QStringLiteral("bad arg"));
+        QCOMPARE(caught.property("direct").toString(), QStringLiteral("direct engine"));
+    }
+
+    void testTryVariantsSilentWithoutEngine()
+    {
+        QObject orphan;
+        QPromise<int> producer;
+        producer.start();
+        producer.addResult(10);
+        producer.finish();
+
+        QPromise<void> voidProducer;
+        voidProducer.start();
+        voidProducer.finish();
+
+        // Any unexpected qWarning fails this test.
+        QTest::failOnWarning();
+
+        QVERIFY(QmlPromise::tryResolved(&orphan).isUndefined());
+        QVERIFY(QmlPromise::tryResolved(&orphan, 123).isUndefined());
+        QVERIFY(QmlPromise::tryResolved(&orphan, nullptr).isUndefined());
+        QVERIFY(QmlPromise::tryResolved(nullptr).isUndefined());
+        QVERIFY(QmlPromise::tryResolved(nullptr, 123).isUndefined());
+        QVERIFY(QmlPromise::tryRejected(&orphan, QStringLiteral("no engine")).isUndefined());
+        QVERIFY(QmlPromise::tryRejected(nullptr, "no engine").isUndefined());
+        QVERIFY(QmlPromise::tryFromFuture(&orphan, QtFuture::makeReadyValueFuture(7)).isUndefined());
+        QVERIFY(QmlPromise::tryToPromise(&orphan, voidProducer.future()).isUndefined());
+        QVERIFY(QmlPromise::tryFromPromise(&orphan, producer).isUndefined());
+        QVERIFY(QmlPromise::tryToPromise(nullptr, producer).isUndefined());
+
+        bool mapperCalled = false;
+        QVERIFY(QmlPromise::tryFromFuture(&orphan, QtFuture::makeReadyValueFuture(7),
+                                          [&](int v) { mapperCalled = true; return v; }).isUndefined());
+        QVERIFY(QmlPromise::tryFromPromise(&orphan, producer,
+                                           [&](int v) { mapperCalled = true; return v; }).isUndefined());
+        QVERIFY(QmlPromise::tryToPromise(&orphan, voidProducer.future(),
+                                         [&]() { mapperCalled = true; return 1; }).isUndefined());
+        QVERIFY(!mapperCalled);
+
+        // When an engine IS provided, try* behaves identically to the standard helpers.
+        QJSEngine engine;
+        engine.globalObject().setProperty("tRes", QmlPromise::tryResolved(&orphan, 11, &engine));
+        engine.globalObject().setProperty("tRej", QmlPromise::tryRejected(&orphan, "nope", &engine));
+        engine.globalObject().setProperty("tMap",
+            QmlPromise::tryFromFuture(&orphan, QtFuture::makeReadyValueFuture(20),
+                                      [](int v) { return v + 2; }, &engine));
+        engine.globalObject().setProperty("tProm",
+            QmlPromise::tryFromPromise(&orphan, producer, [](int v) { return v * 3; }, &engine));
+
+        const auto eval = engine.evaluate(R"js(
+            var ok = false;
+            var values = [];
+            var rejectedMsg = '';
+            Promise.all([tRes, tMap, tProm]).then(v => { values = v; ok = true; });
+            tRej.catch(e => { rejectedMsg = String(e); });
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+        QTRY_VERIFY(engine.globalObject().property("ok").toBool());
+        QTRY_COMPARE(engine.globalObject().property("rejectedMsg").toString(), QStringLiteral("nope"));
+        QCOMPARE(engine.evaluate("values[0]").toInt(), 11);
+        QCOMPARE(engine.evaluate("values[1]").toInt(), 22);
+        QCOMPARE(engine.evaluate("values[2]").toInt(), 30);
+    }
+
+    void testStandardImmediateHelpersWarnWithoutEngine()
+    {
+        QObject orphan;
+        QTest::ignoreMessage(QtWarningMsg, "QmlPromise::resolved: Unable to locate QJSEngine from context.");
+        QVERIFY(QmlPromise::resolved(&orphan).isUndefined());
+
+        QTest::ignoreMessage(QtWarningMsg, "QmlPromise::resolved: Unable to locate QJSEngine from context.");
+        QVERIFY(QmlPromise::resolved(&orphan, 42).isUndefined());
+
+        QTest::ignoreMessage(QtWarningMsg, "QmlPromise::rejected: Unable to locate QJSEngine from context.");
+        QVERIFY(QmlPromise::rejected(&orphan, QStringLiteral("err")).isUndefined());
+
+        QTest::ignoreMessage(QtWarningMsg, "QmlPromise::resolved: A context object is required.");
+        QVERIFY(QmlPromise::resolved(nullptr).isUndefined());
+    }
+
+    void testMapperAsyncAndThreadAffinity()
+    {
+        QJSEngine engine;
+        QObject context;
+        QThread *workerThread = nullptr;
+        QThread *mapperThread = nullptr;
+
+        QFuture<NonDefaultResult> future = QtConcurrent::run([&workerThread]() {
+            workerThread = QThread::currentThread();
+            QThread::msleep(20);
+            return NonDefaultResult(21);
+        });
+
+        QJSValue asyncMapped = QmlPromise::fromFuture(
+            &context,
+            future,
+            [&mapperThread](const NonDefaultResult &r) {
+                mapperThread = QThread::currentThread();
+                return QVariantMap{
+                    { QStringLiteral("value"), r.value * 2 },
+                    { QStringLiteral("label"), QStringLiteral("mapped") }
+                };
+            },
+            &engine);
+
+        // Pointer-to-data-member mapper via fromPromise
+        QPromise<NonDefaultResult> memberProducer;
+        memberProducer.start();
+        memberProducer.addResult(NonDefaultResult(77));
+        memberProducer.finish();
+        QJSValue memberMapped = QmlPromise::fromPromise(
+            &context, memberProducer, &NonDefaultResult::value, &engine);
+
+        // Fast-path already-finished future with mapper
+        QJSValue readyMapped = QmlPromise::toPromise(
+            &context, QtFuture::makeReadyValueFuture(11), [](int v) { return v + 1; }, &engine);
+
+        // Move-only mapper on an async future
+        QFuture<int> moveOnlyFuture = QtConcurrent::run([]() {
+            QThread::msleep(10);
+            return 30;
+        });
+        QJSValue moveOnlyMapped = QmlPromise::fromFuture(
+            &context,
+            moveOnlyFuture,
+            [offset = std::make_unique<int>(5)](int v) { return v + *offset; },
+            &engine);
+
+        engine.globalObject().setProperty("pAsync", asyncMapped);
+        engine.globalObject().setProperty("pMember", memberMapped);
+        engine.globalObject().setProperty("pReady", readyMapped);
+        engine.globalObject().setProperty("pMoveOnly", moveOnlyMapped);
+
+        const auto eval = engine.evaluate(R"js(
+            var done = false;
+            var res = {};
+            Promise.all([pAsync, pMember, pReady, pMoveOnly]).then(vals => {
+                res.value = vals[0].value;
+                res.label = vals[0].label;
+                res.member = vals[1];
+                res.ready = vals[2];
+                res.moveOnly = vals[3];
+                done = true;
+            });
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(engine.globalObject().property("done").toBool(), 5000);
+
+        QCOMPARE(mapperThread, engine.thread());
+        QVERIFY(workerThread != nullptr);
+        QVERIFY(workerThread != mapperThread);
+
+        const QJSValue res = engine.globalObject().property("res");
+        QCOMPARE(res.property("value").toInt(), 42);
+        QCOMPARE(res.property("label").toString(), QStringLiteral("mapped"));
+        QCOMPARE(res.property("member").toInt(), 77);
+        QCOMPARE(res.property("ready").toInt(), 12);
+        QCOMPARE(res.property("moveOnly").toInt(), 35);
+    }
+
+    void testMapperVoidCombinations()
+    {
+        QJSEngine engine;
+        QObject context;
+
+        // 1) QFuture<void> + 0-arg mapper returning a value
+        QFuture<void> voidFuture1 = QtConcurrent::run([]() { QThread::msleep(15); });
+        QJSValue p1 = QmlPromise::fromFuture(
+            &context, voidFuture1, []() { return QStringLiteral("void-mapped"); }, &engine);
+
+        // 2) QFuture<void> + 0-arg void-returning mapper
+        bool sideEffectFromVoid = false;
+        QFuture<void> voidFuture2 = QtConcurrent::run([]() { QThread::msleep(15); });
+        QJSValue p2 = QmlPromise::fromFuture(
+            &context, voidFuture2, [&sideEffectFromVoid]() { sideEffectFromVoid = true; }, &engine);
+
+        // 3) QFuture<int> + void-returning mapper (e.g. mutating main-thread state)
+        int capturedValue = 0;
+        QFuture<int> intFuture = QtConcurrent::run([]() {
+            QThread::msleep(15);
+            return 123;
+        });
+        QJSValue p3 = QmlPromise::fromFuture(
+            &context, intFuture, [&capturedValue](int v) { capturedValue = v; }, &engine);
+
+        engine.globalObject().setProperty("p1", p1);
+        engine.globalObject().setProperty("p2", p2);
+        engine.globalObject().setProperty("p3", p3);
+
+        const auto eval = engine.evaluate(R"js(
+            var done = false;
+            var out = {};
+            Promise.all([p1, p2, p3]).then(vals => {
+                out.v1 = vals[0];
+                out.v2Undef = (vals[1] === undefined);
+                out.v3Undef = (vals[2] === undefined);
+                done = true;
+            });
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(engine.globalObject().property("done").toBool(), 5000);
+
+        QVERIFY(sideEffectFromVoid);
+        QCOMPARE(capturedValue, 123);
+        const QJSValue out = engine.globalObject().property("out");
+        QCOMPARE(out.property("v1").toString(), QStringLiteral("void-mapped"));
+        QVERIFY(out.property("v2Undef").toBool());
+        QVERIFY(out.property("v3Undef").toBool());
+    }
+
+    void testMapperErrorsCancellationAndLifetime()
+    {
+        QJSEngine engine;
+        QObject context;
+
+        // 1) Mapper throwing std::exception rejects Promise with its message
+        QJSValue mapperThrows = QmlPromise::fromFuture(
+            &context,
+            QtFuture::makeReadyValueFuture(5),
+            [](int) -> int { throw std::runtime_error("mapper boom"); },
+            &engine);
+
+        // 2) Upstream future failure skips mapper
+        bool failedMapperCalled = false;
+        QPromise<int> failedProducer;
+        failedProducer.start();
+        failedProducer.setException(std::make_exception_ptr(std::runtime_error("worker boom")));
+        failedProducer.finish();
+        QJSValue workerFailed = QmlPromise::fromPromise(
+            &context, failedProducer, [&](int v) { failedMapperCalled = true; return v; }, &engine);
+
+        // 3) Upstream future cancellation skips mapper
+        bool canceledMapperCalled = false;
+        QPromise<int> canceledProducer;
+        canceledProducer.start();
+        auto canceledFuture = canceledProducer.future();
+        canceledFuture.cancel();
+        canceledProducer.finish();
+        QJSValue workerCanceled = QmlPromise::fromFuture(
+            &context, canceledFuture, [&](int v) { canceledMapperCalled = true; return v; }, &engine);
+
+        // 4) Upstream future finishing without a result skips mapper
+        bool emptyResultMapperCalled = false;
+        QPromise<int> emptyProducer;
+        emptyProducer.start();
+        emptyProducer.finish();
+        QJSValue workerEmpty = QmlPromise::fromPromise(
+            &context, emptyProducer, [&](int v) { emptyResultMapperCalled = true; return v; }, &engine);
+
+        // 5) Context destroyed before completion skips mapper and does not settle
+        auto *ephemeralContext = new QObject;
+        bool destroyedMapperCalled = false;
+        QPromise<int> pendingProducer;
+        pendingProducer.start();
+        QJSValue destroyedCtxPromise = QmlPromise::fromPromise(
+            ephemeralContext,
+            pendingProducer,
+            [&](int v) { destroyedMapperCalled = true; return v; },
+            &engine);
+
+        engine.globalObject().setProperty("pThrow", mapperThrows);
+        engine.globalObject().setProperty("pFail", workerFailed);
+        engine.globalObject().setProperty("pCancel", workerCanceled);
+        engine.globalObject().setProperty("pEmpty", workerEmpty);
+        engine.globalObject().setProperty("pDestroyed", destroyedCtxPromise);
+
+        const auto eval = engine.evaluate(R"js(
+            var errThrow = '', errFail = '', errCancel = '', errEmpty = '';
+            var destroyedSettled = false;
+            pThrow.catch(e => errThrow = String(e));
+            pFail.catch(e => errFail = String(e));
+            pCancel.catch(e => errCancel = String(e));
+            pEmpty.catch(e => errEmpty = String(e));
+            pDestroyed.then(() => destroyedSettled = true, () => destroyedSettled = true);
+        )js");
+        QVERIFY2(!eval.isError(), qPrintable(eval.toString()));
+
+        delete ephemeralContext;
+        pendingProducer.addResult(99);
+        pendingProducer.finish();
+        QCoreApplication::processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        QTRY_COMPARE(engine.globalObject().property("errThrow").toString(), QStringLiteral("mapper boom"));
+        QTRY_COMPARE(engine.globalObject().property("errFail").toString(), QStringLiteral("worker boom"));
+        QTRY_COMPARE(engine.globalObject().property("errCancel").toString(), QStringLiteral("Operation was canceled."));
+        QTRY_COMPARE(engine.globalObject().property("errEmpty").toString(), QStringLiteral("Operation finished without a result."));
+        QVERIFY(!failedMapperCalled);
+        QVERIFY(!canceledMapperCalled);
+        QVERIFY(!emptyResultMapperCalled);
+        QVERIFY(!destroyedMapperCalled);
+        QVERIFY(!engine.globalObject().property("destroyedSettled").toBool());
+        QVERIFY(engine.findChildren<QFutureWatcherBase *>().isEmpty());
+    }
+
+    void testNewHelpersInQml()
+    {
+        QQmlEngine engine;
+        QObject ctx;
+
+        // Verify QQmlEngine* (derived from QJSEngine*) selects the engine parameter unambiguously.
+        QVERIFY(QmlPromise::resolved(&ctx, &engine).isObject());
+        QVERIFY(QmlPromise::fromFuture(&ctx, QtFuture::makeReadyValueFuture(5), &engine).isObject());
+
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), this);
+
+        QQmlComponent component(&engine);
+        component.setData(
+            "import QtQml\n"
+            "QtObject {\n"
+            "    property bool done: false\n"
+            "    property int resolvedNum: -1\n"
+            "    property int resolvedZero: -1\n"
+            "    property bool resolvedVoidOk: false\n"
+            "    property bool resolvedNullptrOk: false\n"
+            "    property string rejectedReason: ''\n"
+            "    property int mappedValue: -1\n"
+            "    Component.onCompleted: {\n"
+            "        Promise.all([\n"
+            "            backend.immediateResolved(7),\n"
+            "            backend.immediateResolvedZero(),\n"
+            "            backend.immediateResolvedVoid(),\n"
+            "            backend.immediateResolvedNullptrEngine(),\n"
+            "            backend.fetchMappedAsync(21)\n"
+            "        ]).then(function(vals) {\n"
+            "            resolvedNum = vals[0];\n"
+            "            resolvedZero = vals[1];\n"
+            "            resolvedVoidOk = (vals[2] === undefined);\n"
+            "            resolvedNullptrOk = (vals[3] === undefined);\n"
+            "            mappedValue = vals[4].doubled;\n"
+            "            return backend.immediateRejected('precondition failed');\n"
+            "        }).catch(function(err) {\n"
+            "            rejectedReason = String(err);\n"
+            "            done = true;\n"
+            "        });\n"
+            "    }\n"
+            "}\n",
+            QUrl()
+        );
+
+        QVERIFY2(!component.isError(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> obj(component.create());
+        QVERIFY2(!obj.isNull(), qPrintable(component.errorString()));
+        QTRY_VERIFY_WITH_TIMEOUT(obj->property("done").toBool(), 5000);
+        QCOMPARE(obj->property("resolvedNum").toInt(), 7);
+        QCOMPARE(obj->property("resolvedZero").toInt(), 0);
+        QVERIFY(obj->property("resolvedVoidOk").toBool());
+        QVERIFY(obj->property("resolvedNullptrOk").toBool());
+        QCOMPARE(obj->property("mappedValue").toInt(), 42);
+        QCOMPARE(obj->property("rejectedReason").toString(), QStringLiteral("precondition failed"));
     }
 };
 

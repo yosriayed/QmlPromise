@@ -8,8 +8,11 @@
 #include <QPointer>
 #include <QVariant>
 #include <QException>
+#include <concepts>
 #include <exception>
+#include <functional>
 #include <type_traits>
+#include <utility>
 
 namespace QmlPromise {
 
@@ -148,13 +151,63 @@ inline QJSValue toScriptValueHelper(QJSEngine *engine, Val &&val)
                           std::is_same_v<Decayed, bool> ||
                           std::is_same_v<Decayed, QString>) {
         return QJSValue(std::forward<Val>(val));
+    } else if constexpr (std::is_same_v<Decayed, const char *> ||
+                          std::is_same_v<Decayed, char *>) {
+        return QJSValue(QString::fromUtf8(val));
     } else {
         return engine->toScriptValue(std::forward<Val>(val));
     }
 }
 
-template <typename T>
-inline void settlePromise(QJSEngine *engine, QFuture<T> future, const QJSValue &resolve, const QJSValue &reject)
+struct IdentityMapper {};
+
+template <typename Mapper, typename T>
+struct IsFutureMapper : std::bool_constant<
+    !std::is_convertible_v<std::decay_t<Mapper>, QJSEngine *> &&
+    std::constructible_from<std::decay_t<Mapper>, Mapper> &&
+    std::is_invocable_v<std::decay_t<Mapper> &, T>> {};
+
+template <typename Mapper>
+struct IsFutureMapper<Mapper, void> : std::bool_constant<
+    !std::is_convertible_v<std::decay_t<Mapper>, QJSEngine *> &&
+    std::constructible_from<std::decay_t<Mapper>, Mapper> &&
+    std::is_invocable_v<std::decay_t<Mapper> &>> {};
+
+template <typename Mapper, typename T>
+concept FutureResultMapper = IsFutureMapper<Mapper, T>::value;
+
+inline QJSEngine *resolveEngine(QObject *context,
+                                QJSEngine *engine,
+                                const char *caller,
+                                bool warnIfMissing)
+{
+    if (!context) {
+        if (warnIfMissing) {
+            qWarning("%s: A context object is required.", caller);
+        }
+        return nullptr;
+    }
+    if (!engine) {
+        engine = qobject_cast<QJSEngine *>(context);
+    }
+    if (!engine) {
+        engine = qjsEngine(context);
+    }
+    if (!engine) {
+        if (warnIfMissing) {
+            qWarning("%s: Unable to locate QJSEngine from context.", caller);
+        }
+        return nullptr;
+    }
+    return engine;
+}
+
+template <typename T, typename Mapper = IdentityMapper>
+inline void settlePromise(QJSEngine *engine,
+                          QFuture<T> future,
+                          const QJSValue &resolve,
+                          const QJSValue &reject,
+                          Mapper &&mapper = {})
 {
     try {
         // Exceptions also mark a future canceled; rethrow them before testing cancellation.
@@ -162,13 +215,33 @@ inline void settlePromise(QJSEngine *engine, QFuture<T> future, const QJSValue &
         if (future.isCanceled()) {
             reject.call({ QStringLiteral("Operation was canceled.") });
         } else if constexpr (std::is_void_v<T>) {
-            resolve.call();
+            if constexpr (std::is_same_v<std::decay_t<Mapper>, IdentityMapper>) {
+                resolve.call();
+            } else {
+                using Mapped = std::invoke_result_t<Mapper &>;
+                if constexpr (std::is_void_v<Mapped>) {
+                    std::invoke(mapper);
+                    resolve.call();
+                } else {
+                    resolve.call({ toScriptValueHelper(engine, std::invoke(mapper)) });
+                }
+            }
         } else {
             if (future.resultCount() == 0) {
                 reject.call({ QStringLiteral("Operation finished without a result.") });
                 return;
             }
-            resolve.call({ toScriptValueHelper(engine, future.result()) });
+            if constexpr (std::is_same_v<std::decay_t<Mapper>, IdentityMapper>) {
+                resolve.call({ toScriptValueHelper(engine, future.result()) });
+            } else {
+                using Mapped = std::invoke_result_t<Mapper &, T>;
+                if constexpr (std::is_void_v<Mapped>) {
+                    std::invoke(mapper, future.result());
+                    resolve.call();
+                } else {
+                    resolve.call({ toScriptValueHelper(engine, std::invoke(mapper, future.result())) });
+                }
+            }
         }
     } catch (const QUnhandledException &ue) {
         if (ue.exception()) {
@@ -189,11 +262,124 @@ inline void settlePromise(QJSEngine *engine, QFuture<T> future, const QJSValue &
     }
 }
 
+template <typename T, typename Mapper = IdentityMapper>
+inline QJSValue toPromiseImpl(QObject *context,
+                              QFuture<T> future,
+                              Mapper &&mapper,
+                              QJSEngine *engine,
+                              const char *caller,
+                              bool warnIfMissing)
+{
+    engine = resolveEngine(context, engine, caller, warnIfMissing);
+    if (!engine) {
+        return QJSValue();
+    }
+
+    QJSValue promise, resolve, reject;
+    if (!createPromiseResolvers(engine, promise, resolve, reject)) {
+        qWarning("%s: Failed to initialize JavaScript Promise.", caller);
+        return QJSValue();
+    }
+
+    // Fast-path: if the future is already completed, settle the Promise immediately
+    // without allocating a QFutureWatcher, setting up signal-slot connections, or
+    // posting deferred deletion events to the event loop.
+    if (future.isFinished()) {
+        settlePromise(engine, future, resolve, reject, mapper);
+        return promise;
+    }
+
+    // Each bridge observes independently, leaving the future's continuation slot free.
+    // Parenting to the engine prevents callbacks from outliving the JS runtime.
+    auto *watcher = new QFutureWatcher<T>(engine);
+    const QPointer<QObject> guardedContext(context);
+    if (context && context != engine) {
+        QObject::connect(context, &QObject::destroyed, watcher, &QObject::deleteLater);
+    }
+    QObject::connect(watcher, &QFutureWatcher<T>::finished, watcher,
+                     [watcher, guardedContext, engine, resolve, reject,
+                      mapper = std::forward<Mapper>(mapper)]() mutable {
+        watcher->deleteLater();
+        if (!guardedContext) {
+            return;
+        }
+
+        settlePromise(engine, watcher->future(), resolve, reject, mapper);
+    });
+    watcher->setFuture(future);
+
+    return promise;
+}
+
+inline QJSValue resolvedVoidImpl(QObject *context,
+                                 QJSEngine *engine,
+                                 const char *caller,
+                                 bool warnIfMissing)
+{
+    engine = resolveEngine(context, engine, caller, warnIfMissing);
+    if (!engine) {
+        return QJSValue();
+    }
+
+    QJSValue promise, resolve, reject;
+    if (!createPromiseResolvers(engine, promise, resolve, reject)) {
+        qWarning("%s: Failed to initialize JavaScript Promise.", caller);
+        return QJSValue();
+    }
+
+    resolve.call();
+    return promise;
+}
+
+template <typename Val>
+inline QJSValue resolvedValueImpl(QObject *context,
+                                  Val &&value,
+                                  QJSEngine *engine,
+                                  const char *caller,
+                                  bool warnIfMissing)
+{
+    engine = resolveEngine(context, engine, caller, warnIfMissing);
+    if (!engine) {
+        return QJSValue();
+    }
+
+    QJSValue promise, resolve, reject;
+    if (!createPromiseResolvers(engine, promise, resolve, reject)) {
+        qWarning("%s: Failed to initialize JavaScript Promise.", caller);
+        return QJSValue();
+    }
+
+    resolve.call({ toScriptValueHelper(engine, std::forward<Val>(value)) });
+    return promise;
+}
+
+template <typename Reason>
+inline QJSValue rejectedImpl(QObject *context,
+                             Reason &&reason,
+                             QJSEngine *engine,
+                             const char *caller,
+                             bool warnIfMissing)
+{
+    engine = resolveEngine(context, engine, caller, warnIfMissing);
+    if (!engine) {
+        return QJSValue();
+    }
+
+    QJSValue promise, resolve, reject;
+    if (!createPromiseResolvers(engine, promise, resolve, reject)) {
+        qWarning("%s: Failed to initialize JavaScript Promise.", caller);
+        return QJSValue();
+    }
+
+    reject.call({ toScriptValueHelper(engine, std::forward<Reason>(reason)) });
+    return promise;
+}
+
 } // namespace detail
 
 /**
  * @brief Converts a QFuture<T> to a native JavaScript Promise (QJSValue) in QML.
- * 
+ *
  * @tparam T The result type of the QFuture.
  * @param context The QObject context (must live in the GUI/QML thread, typically 'this').
  * @param future The QFuture to observe (passed by value as QFuture is lightweight).
@@ -203,51 +389,22 @@ inline void settlePromise(QJSEngine *engine, QFuture<T> future, const QJSValue &
 template <typename T>
 QJSValue toPromise(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr)
 {
-    if (!context) {
-        qWarning("QmlPromise::toPromise: A context object is required.");
-        return QJSValue();
-    }
-    if (!engine) {
-        engine = qjsEngine(context);
-    }
-    if (!engine) {
-        qWarning("QmlPromise::toPromise: Unable to locate QJSEngine from context.");
-        return QJSValue();
-    }
+    return detail::toPromiseImpl(
+        context, std::move(future), detail::IdentityMapper{}, engine, "QmlPromise::toPromise", true);
+}
 
-    QJSValue promise, resolve, reject;
-    if (!detail::createPromiseResolvers(engine, promise, resolve, reject)) {
-        qWarning("QmlPromise::toPromise: Failed to initialize JavaScript Promise.");
-        return QJSValue();
-    }
-
-    // Fast-path: if the future is already completed, settle the Promise immediately
-    // without allocating a QFutureWatcher, setting up signal-slot connections, or
-    // posting deferred deletion events to the event loop.
-    if (future.isFinished()) {
-        detail::settlePromise(engine, future, resolve, reject);
-        return promise;
-    }
-
-    // Each bridge observes independently, leaving the future's continuation slot free.
-    // Parenting to the engine prevents callbacks from outliving the JS runtime.
-    auto *watcher = new QFutureWatcher<T>(engine);
-    const QPointer<QObject> guardedContext(context);
-    if (context) {
-        QObject::connect(context, &QObject::destroyed, watcher, &QObject::deleteLater);
-    }
-    QObject::connect(watcher, &QFutureWatcher<T>::finished, watcher,
-                     [watcher, guardedContext, engine, resolve, reject]() mutable {
-        watcher->deleteLater();
-        if (!guardedContext) {
-            return;
-        }
-
-        detail::settlePromise(engine, watcher->future(), resolve, reject);
-    });
-    watcher->setFuture(future);
-
-    return promise;
+/**
+ * @brief Converts a QFuture<T> to a JavaScript Promise, transforming its result on the engine thread.
+ *
+ * The mapper runs on the QJSEngine thread only when the future succeeds and @p context is still
+ * alive. Any exception thrown by @p mapper rejects the returned Promise.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+QJSValue toPromise(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return detail::toPromiseImpl(
+        context, std::move(future), std::forward<Mapper>(mapper), engine, "QmlPromise::toPromise", true);
 }
 
 /**
@@ -260,18 +417,190 @@ QJSValue toPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engi
 }
 
 /**
+ * @brief Overload accepting a QPromise<T> and a result mapper invoked on the engine thread.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+QJSValue toPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return toPromise(context, promise.future(), std::forward<Mapper>(mapper), engine);
+}
+
+/**
  * @brief Alias for toPromise (reads naturally as QmlPromise::fromFuture(this, future)).
  */
 template <typename T>
 inline QJSValue fromFuture(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr)
 {
-    return toPromise(context, future, engine);
+    return toPromise(context, std::move(future), engine);
 }
 
+/**
+ * @brief Alias for toPromise with a result mapper invoked on the engine thread.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue fromFuture(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return toPromise(context, std::move(future), std::forward<Mapper>(mapper), engine);
+}
+
+/**
+ * @brief Alias for toPromise accepting a QPromise<T>.
+ */
 template <typename T>
 inline QJSValue fromPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engine = nullptr)
 {
     return toPromise(context, promise.future(), engine);
+}
+
+/**
+ * @brief Alias for toPromise accepting a QPromise<T> and a result mapper.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue fromPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return toPromise(context, promise.future(), std::forward<Mapper>(mapper), engine);
+}
+
+/**
+ * @brief Like toPromise(), but silently returns an undefined QJSValue when no QJSEngine is attached.
+ *
+ * Useful in Q_INVOKABLE methods that may also be called directly from pure C++ or unit tests
+ * without an active QML/JS engine.
+ */
+template <typename T>
+inline QJSValue tryToPromise(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr)
+{
+    return detail::toPromiseImpl(
+        context, std::move(future), detail::IdentityMapper{}, engine, "QmlPromise::tryToPromise", false);
+}
+
+/**
+ * @brief Silent missing-engine variant of toPromise() with a result mapper.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue tryToPromise(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return detail::toPromiseImpl(
+        context, std::move(future), std::forward<Mapper>(mapper), engine, "QmlPromise::tryToPromise", false);
+}
+
+/**
+ * @brief Silent missing-engine variant of toPromise() accepting a QPromise<T>.
+ */
+template <typename T>
+inline QJSValue tryToPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, promise.future(), engine);
+}
+
+/**
+ * @brief Silent missing-engine variant of toPromise() accepting a QPromise<T> and a result mapper.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue tryToPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, promise.future(), std::forward<Mapper>(mapper), engine);
+}
+
+/**
+ * @brief Alias for tryToPromise() accepting a QFuture<T>.
+ */
+template <typename T>
+inline QJSValue tryFromFuture(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, std::move(future), engine);
+}
+
+/**
+ * @brief Alias for tryToPromise() accepting a QFuture<T> and a result mapper.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue tryFromFuture(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, std::move(future), std::forward<Mapper>(mapper), engine);
+}
+
+/**
+ * @brief Alias for tryToPromise() accepting a QPromise<T>.
+ */
+template <typename T>
+inline QJSValue tryFromPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, promise.future(), engine);
+}
+
+/**
+ * @brief Alias for tryToPromise() accepting a QPromise<T> and a result mapper.
+ */
+template <typename T, typename Mapper>
+    requires detail::FutureResultMapper<Mapper, T>
+inline QJSValue tryFromPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr)
+{
+    return tryToPromise(context, promise.future(), std::forward<Mapper>(mapper), engine);
+}
+
+/**
+ * @brief Creates a JavaScript Promise that is immediately fulfilled with undefined.
+ */
+inline QJSValue resolved(QObject *context, QJSEngine *engine = nullptr)
+{
+    return detail::resolvedVoidImpl(context, engine, "QmlPromise::resolved", true);
+}
+
+/**
+ * @brief Creates a JavaScript Promise that is immediately fulfilled with @p value.
+ */
+template <typename Val>
+    requires (!std::is_convertible_v<std::decay_t<Val>, QJSEngine *>)
+inline QJSValue resolved(QObject *context, Val &&value, QJSEngine *engine = nullptr)
+{
+    return detail::resolvedValueImpl(context, std::forward<Val>(value), engine, "QmlPromise::resolved", true);
+}
+
+/**
+ * @brief Creates a JavaScript Promise that is immediately rejected with @p reason.
+ *
+ * Settles directly via JS reject() without allocating a QPromise or throwing a C++ exception.
+ */
+template <typename Reason>
+    requires (!std::is_convertible_v<std::decay_t<Reason>, QJSEngine *>)
+inline QJSValue rejected(QObject *context, Reason &&reason, QJSEngine *engine = nullptr)
+{
+    return detail::rejectedImpl(context, std::forward<Reason>(reason), engine, "QmlPromise::rejected", true);
+}
+
+/**
+ * @brief Silent missing-engine variant of resolved() fulfilled with undefined.
+ */
+inline QJSValue tryResolved(QObject *context, QJSEngine *engine = nullptr)
+{
+    return detail::resolvedVoidImpl(context, engine, "QmlPromise::tryResolved", false);
+}
+
+/**
+ * @brief Silent missing-engine variant of resolved() fulfilled with @p value.
+ */
+template <typename Val>
+    requires (!std::is_convertible_v<std::decay_t<Val>, QJSEngine *>)
+inline QJSValue tryResolved(QObject *context, Val &&value, QJSEngine *engine = nullptr)
+{
+    return detail::resolvedValueImpl(context, std::forward<Val>(value), engine, "QmlPromise::tryResolved", false);
+}
+
+/**
+ * @brief Silent missing-engine variant of rejected().
+ */
+template <typename Reason>
+    requires (!std::is_convertible_v<std::decay_t<Reason>, QJSEngine *>)
+inline QJSValue tryRejected(QObject *context, Reason &&reason, QJSEngine *engine = nullptr)
+{
+    return detail::rejectedImpl(context, std::forward<Reason>(reason), engine, "QmlPromise::tryRejected", false);
 }
 
 } // namespace QmlPromise

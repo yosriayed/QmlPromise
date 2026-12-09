@@ -85,8 +85,11 @@ Promise.all([backend.fetchData("A"), backend.fetchData("B")])
 - **Zero Dependencies**: Pure Qt 6 (Core, Qml, Concurrent). No third-party dependencies, no external QML plugins to install.
 - **Type-safe**: Works automatically with any type `T` supported by `QJSEngine::toScriptValue()` (primitives, `QString`, `QList`, custom structs registered with Qt's meta-type system).
 - **Void Support**: Fully supports `QFuture<void>` tasks.
+- **Immediate Settled Promises**: `QmlPromise::resolved()` and `QmlPromise::rejected()` settle directly in JS without `QPromise` allocations or C++ exception overhead.
+- **Main-Thread Result Mappers**: Optional mapper overloads on `fromFuture()` / `fromPromise()` / `toPromise()` transform C++ results on the `QJSEngine` thread before resolving.
+- **C++/QML Dual-Use Helpers (`try*`)**: `tryFromFuture()`, `tryFromPromise()`, `tryToPromise()`, `tryResolved()`, and `tryRejected()` silently return an undefined `QJSValue` when called without an attached `QJSEngine` (such as pure C++ unit tests).
 - **Guaranteed Thread Safety**: Schedules Promise resolution/rejection onto the QML GUI thread using independent `QFutureWatcher` observers owned by the JavaScript engine.
-- **Automatic Error Propagation**: C++ exceptions and task cancellations are automatically forwarded to JavaScript's `.catch()` / rejection handlers.
+- **Automatic Error Propagation**: C++ exceptions (including exceptions thrown by result mappers) and task cancellations are automatically forwarded to JavaScript's `.catch()` / rejection handlers.
 
 ---
 
@@ -97,27 +100,73 @@ All functions reside in the `QmlPromise` namespace:
 ```cpp
 namespace QmlPromise {
 
-// Converts a QFuture<T> into a JavaScript Promise
+// Converts a QFuture<T> (including QFuture<void>) into a JavaScript Promise
 template <typename T>
 QJSValue fromFuture(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr);
 
-// Converts a QFuture<void> into a JavaScript Promise
-QJSValue fromFuture(QObject *context, QFuture<void> future, QJSEngine *engine = nullptr);
+// Converts a QFuture<T> into a Promise, transforming its result on the engine thread
+template <typename T, typename Mapper>
+QJSValue fromFuture(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr);
 
-// Converts a QPromise<T> into a JavaScript Promise
+// Converts a QPromise<T> into a JavaScript Promise (with optional engine-thread mapper)
 template <typename T>
 QJSValue fromPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engine = nullptr);
 
-// Alternative synonym
+template <typename T, typename Mapper>
+QJSValue fromPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr);
+
+// Alternative synonyms for fromFuture / fromPromise
 template <typename T>
 QJSValue toPromise(QObject *context, QFuture<T> future, QJSEngine *engine = nullptr);
+
+template <typename T, typename Mapper>
+QJSValue toPromise(QObject *context, QFuture<T> future, Mapper &&mapper, QJSEngine *engine = nullptr);
+
+template <typename T>
+QJSValue toPromise(QObject *context, const QPromise<T> &promise, QJSEngine *engine = nullptr);
+
+template <typename T, typename Mapper>
+QJSValue toPromise(QObject *context, const QPromise<T> &promise, Mapper &&mapper, QJSEngine *engine = nullptr);
+
+// Immediate settled Promises (no QPromise allocation or C++ exception throw)
+QJSValue resolved(QObject *context, QJSEngine *engine = nullptr);
+
+template <typename Val>
+QJSValue resolved(QObject *context, Val &&value, QJSEngine *engine = nullptr);
+
+template <typename Reason>
+QJSValue rejected(QObject *context, Reason &&reason, QJSEngine *engine = nullptr);
+
+// Silent missing-engine variants (return undefined QJSValue without qWarning when no QJSEngine is attached)
+// Mirror all overloads above: tryFromFuture, tryFromPromise, tryToPromise, tryResolved, tryRejected.
 
 // Explicitly installs Promise.prototype.finally if missing; safe to call repeatedly.
 // Call on the engine thread before using .finally(). Never called by conversion.
 void installFinallyPolyfill(QJSEngine *engine);
 
 }
+```
 
+### Immediate Preconditions, Result Mappers & Dual C++/QML Calls
+
+```cpp
+Q_INVOKABLE QJSValue fetchUser(int id)
+{
+    if (id <= 0) {
+        // Immediate rejection without allocating a QPromise or throwing in C++
+        return QmlPromise::tryRejected(this, QStringLiteral("Invalid user id"));
+    }
+    if (m_cache.contains(id)) {
+        return QmlPromise::tryResolved(this, m_cache.value(id));
+    }
+
+    QFuture<UserRecord> future = m_api->getUser(id);
+
+    // Transform the custom C++ struct on the QJSEngine thread; stays silent in C++ tests without a QML engine
+    return QmlPromise::tryFromFuture(this, future, [](const UserRecord &u) {
+        return QVariantMap{{ QStringLiteral("id"), u.id }, { QStringLiteral("name"), u.name }};
+    });
+}
 ```
 
 ---
